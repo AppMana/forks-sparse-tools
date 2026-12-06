@@ -52,6 +52,10 @@ func NewBufferedFileIoProcessorByFP(fp *os.File) *BufferedFileIoProcessor {
 	return &BufferedFileIoProcessor{NewFiemapFile(fp)}
 }
 
+func (file *BufferedFileIoProcessor) WriteAt(data []byte, offset int64) (int, error) {
+	return file.writeAt(data, offset)
+}
+
 func (file *BufferedFileIoProcessor) UnmapAt(length uint32, offset int64) (int, error) {
 	return int(length), file.PunchHole(offset, int64(length))
 }
@@ -80,7 +84,11 @@ func (file *BufferedFileIoProcessor) Close() error {
 	if err := file.Sync(); err != nil {
 		return err
 	}
-	return file.File.Close()
+	return file.closeFile()
+}
+
+func (file *DirectFileIoProcessor) Close() error {
+	return file.closeFile()
 }
 
 type DirectFileIoProcessor struct {
@@ -124,12 +132,12 @@ func (file *DirectFileIoProcessor) ReadAt(data []byte, offset int64) (int, error
 // Use AllocateAligned to avoid extra data buffer copy
 func (file *DirectFileIoProcessor) WriteAt(data []byte, offset int64) (int, error) {
 	if alignmentShift(data) == 0 {
-		return file.File.WriteAt(data, offset)
+		return file.writeAt(data, offset)
 	}
 	// Write unaligned
 	buf := AllocateAligned(len(data))
 	copy(buf, data)
-	n, err := file.File.WriteAt(buf, offset)
+	n, err := file.writeAt(buf, offset)
 	return n, err
 }
 

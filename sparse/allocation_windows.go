@@ -1,86 +1,119 @@
 package sparse
 
 import (
-	"bytes"
 	"fmt"
 	"os"
-	"strings"
-
-	"golang.org/x/sys/windows"
+	"path/filepath"
 )
 
 const (
 	allocationProbeSize   = 1 << 20
 	allocationProbeOffset = 8192
-	allocationProbeLength = 4096
 )
 
-// CheckExactAllocation returns an error unless sparse files in dir report
-// their allocated ranges at 4 KiB granularity. The replica maps every 4 KiB
-// block of a volume to the snapshot layer holding it from the layers'
-// allocated ranges, so coarser reporting makes a layer claim blocks it never
-// wrote and reads return the wrong data. NTFS allocates sparse files in 64 KiB
-// units, as does ReFS formatted with 64 KiB clusters; ReFS with 4 KiB clusters
-// is exact. The check writes one 4 KiB block into a sparse probe file and
-// requires FSCTL_QUERY_ALLOCATED_RANGES to return exactly that block.
-func CheckExactAllocation(dir string) error {
+// AllocationUnit measures the unit in which the volume holding dir allocates
+// sparse files: it writes one 4 KiB block into a sparse probe file and returns
+// the length of the allocated range that contains it. NTFS with 4 KiB
+// clusters and ReFS with 64 KiB clusters allocate 64 KiB; ReFS with 4 KiB
+// clusters allocates 4 KiB.
+func AllocationUnit(dir string) (int64, error) {
 	probe, err := os.CreateTemp(dir, ".longhorn-allocation-probe-*")
 	if err != nil {
-		return fmt.Errorf("failed to create the allocation probe in %v: %w", dir, err)
+		return 0, fmt.Errorf("failed to create the allocation probe in %v: %w", dir, err)
 	}
 	name := probe.Name()
 	if err := probe.Close(); err != nil {
 		_ = os.Remove(name)
-		return err
+		return 0, err
 	}
 	defer os.Remove(name)
 
-	ranges, err := probeAllocatedRanges(name)
-	if err != nil {
-		return fmt.Errorf("failed to probe sparse allocation in %v: %w", dir, err)
-	}
-	if len(ranges) == 1 && ranges[0].Logical == allocationProbeOffset && ranges[0].Length == allocationProbeLength {
-		return nil
-	}
-	described := make([]string, 0, len(ranges))
-	for _, r := range ranges {
-		described = append(described, fmt.Sprintf("[%d, %d)", r.Logical, r.Logical+r.Length))
-	}
-	return fmt.Errorf("volume %v (%v) does not report exact sparse allocation: a %d-byte write at offset %d is reported allocated as %v; "+
-		"Longhorn replica disks on Windows need ReFS with 4 KiB clusters",
-		volumeRoot(dir), dir, allocationProbeLength, allocationProbeOffset, strings.Join(described, " "))
-}
-
-func probeAllocatedRanges(name string) ([]Extent, error) {
 	file, err := openDirectFile(name, os.O_RDWR, 0600, false)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	defer file.Close()
 	if err := file.Truncate(allocationProbeSize); err != nil {
-		return nil, err
+		return 0, err
 	}
-	if _, err := file.WriteAt(bytes.Repeat([]byte{0xa5}, allocationProbeLength), allocationProbeOffset); err != nil {
-		return nil, err
+	if _, err := file.WriteAt(AllocateAligned(BlockSize), allocationProbeOffset); err != nil {
+		return 0, err
 	}
-	if err := file.Sync(); err != nil {
-		return nil, err
+	ranges, _, err := queryVolumeAllocatedRanges(file, 0, allocationProbeSize, 16)
+	if err != nil {
+		return 0, err
 	}
-	_, extents, errno := NewFiemapFile(file).FiemapRegion(16, 0, allocationProbeSize)
-	if errno != 0 {
-		return nil, errno
+	for _, r := range ranges {
+		if int64(r.Logical) <= allocationProbeOffset && int64(r.Logical+r.Length) >= allocationProbeOffset+BlockSize {
+			return int64(r.Length), nil
+		}
 	}
-	return extents, nil
+	return 0, fmt.Errorf("the allocation probe in %v reported %v, which does not hold the block it wrote", dir, ranges)
 }
 
-func volumeRoot(dir string) string {
-	path, err := windows.UTF16PtrFromString(dir)
+// CreateSparseFile creates name, replacing any file there, as an empty sparse
+// file for a writer that writes it through its own handle.
+func CreateSparseFile(name string) (*os.File, error) {
+	return openDirectFileFlags(name, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0666, 0)
+}
+
+// AdoptAllocation gives name, a sparse file a writer outside this package
+// filled, the allocation map of the blocks written to it. It is exact when the
+// writer started from an empty sparse file and wrote only whole blocks of
+// blockSize at multiples of blockSize, allocating every block it wrote, and
+// the volume allocates in a unit that divides blockSize: the volume's
+// allocated ranges are then exactly the written blocks. Ranges that are not
+// whole blocks mean another writer, and AdoptAllocation fails.
+func AdoptAllocation(name string, blockSize int64) error {
+	unit, err := AllocationUnit(filepath.Dir(name))
 	if err != nil {
-		return dir
+		return err
 	}
-	root := make([]uint16, windows.MAX_PATH)
-	if err := windows.GetVolumePathName(path, &root[0], uint32(len(root))); err != nil {
-		return dir
+	if blockSize%unit != 0 {
+		return fmt.Errorf("the volume of %v allocates in %d-byte units, which do not divide the %d-byte blocks written to it", name, unit, blockSize)
 	}
-	return windows.UTF16ToString(root)
+	file, err := openShareDelete(name, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	if mapName, err := allocationMapPath(file); err != nil {
+		return err
+	} else if _, err := os.Stat(mapName); err == nil {
+		return fmt.Errorf("%v already has an allocation map", name)
+	}
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	m := newAllocationMap(file)
+	defer m.close()
+	m.recovered = true
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, err := m.openStore(true); err != nil {
+		return err
+	}
+	for start := int64(0); start < info.Size(); {
+		ranges, more, err := queryVolumeAllocatedRanges(file, start, info.Size()-start, 1024)
+		if err != nil {
+			return err
+		}
+		for _, r := range ranges {
+			begin, end := int64(r.Logical), int64(r.Logical+r.Length)
+			if begin%blockSize != 0 || (end%blockSize != 0 && end != info.Size()) {
+				return fmt.Errorf("%v has allocated range [%d, %d), which is not whole %d-byte blocks", name, begin, end, blockSize)
+			}
+			if err := m.update(begin/mapBlock, (end-1)/mapBlock, func(p *mapPage, i int64) {
+				setBit(&p.set, i, true)
+			}); err != nil {
+				return err
+			}
+			start = end
+		}
+		if !more {
+			break
+		}
+	}
+	return nil
 }

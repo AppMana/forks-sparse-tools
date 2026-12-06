@@ -4,9 +4,6 @@ import (
 	"errors"
 	"os"
 	"syscall"
-	"unsafe"
-
-	"golang.org/x/sys/windows"
 )
 
 const (
@@ -28,6 +25,7 @@ type Extent struct {
 
 type FiemapFile struct {
 	*os.File
+	alloc *allocationMap
 }
 
 type fileAllocatedRangeBuffer struct {
@@ -36,7 +34,7 @@ type fileAllocatedRangeBuffer struct {
 }
 
 func NewFiemapFile(file *os.File) *FiemapFile {
-	return &FiemapFile{file}
+	return &FiemapFile{File: file, alloc: newAllocationMap(file)}
 }
 
 func (f FiemapFile) Fiemap(size uint32) (uint32, []Extent, syscall.Errno) {
@@ -47,40 +45,18 @@ func (f FiemapFile) Fiemap(size uint32) (uint32, []Extent, syscall.Errno) {
 	return f.FiemapRegion(size, 0, uint64(info.Size()))
 }
 
+// FiemapRegion returns the layer's blocks in the region from its allocation
+// map, never the volume's allocation units.
 func (f FiemapFile) FiemapRegion(numExtents uint32, start uint64, length uint64) (uint32, []Extent, syscall.Errno) {
 	if numExtents == 0 {
 		numExtents = 1024
 	}
-	input := fileAllocatedRangeBuffer{FileOffset: int64(start), Length: int64(length)}
-	output := make([]fileAllocatedRangeBuffer, numExtents)
-	var returned uint32
-	err := windows.DeviceIoControl(
-		windows.Handle(f.Fd()),
-		fsctlQueryAllocatedRanges,
-		(*byte)(unsafe.Pointer(&input)),
-		uint32(unsafe.Sizeof(input)),
-		(*byte)(unsafe.Pointer(&output[0])),
-		uint32(uintptr(len(output))*unsafe.Sizeof(output[0])),
-		&returned,
-		nil,
-	)
-	more := errors.Is(err, windows.ERROR_MORE_DATA)
-	if err != nil && !more {
+	extents, more, err := f.alloc.extents(int64(start), int64(length), int(numExtents))
+	if err != nil {
 		return 0, nil, windowsErrno(err)
 	}
-
-	count := int(returned / uint32(unsafe.Sizeof(output[0])))
-	extents := make([]Extent, 0, count)
-	for index, allocated := range output[:count] {
-		flags := uint32(0)
-		if index == count-1 && !more {
-			flags = FIEMAP_EXTENT_LAST
-		}
-		extents = append(extents, Extent{
-			Logical: uint64(allocated.FileOffset),
-			Length:  uint64(allocated.Length),
-			Flags:   flags,
-		})
+	if len(extents) > 0 && !more {
+		extents[len(extents)-1].Flags = FIEMAP_EXTENT_LAST
 	}
 	return uint32(len(extents)), extents, 0
 }
@@ -96,18 +72,28 @@ func (f FiemapFile) Fallocate(offset int64, length int64) error {
 }
 
 func (f FiemapFile) PunchHole(offset int64, length int64) error {
-	zeroRange := fileAllocatedRangeBuffer{FileOffset: offset, Length: offset + length}
-	var returned uint32
-	return windows.DeviceIoControl(
-		windows.Handle(f.Fd()),
-		fsctlSetZeroData,
-		(*byte)(unsafe.Pointer(&zeroRange)),
-		uint32(unsafe.Sizeof(zeroRange)),
-		nil,
-		0,
-		&returned,
-		nil,
-	)
+	return f.alloc.punchHole(offset, length)
+}
+
+func (f *FiemapFile) writeAt(data []byte, offset int64) (int, error) {
+	return f.alloc.writeAt(data, offset, f.File.WriteAt)
+}
+
+// Truncate drops blocks a shrink cuts off from the allocation map.
+func (f *FiemapFile) Truncate(size int64) error {
+	return f.alloc.truncate(size, f.File.Truncate)
+}
+
+// RecoverAllocation finishes or undoes the changes a stopped writer left in
+// the layer. Only the layer's writer may call it.
+func (f *FiemapFile) RecoverAllocation() error {
+	f.alloc.mu.Lock()
+	defer f.alloc.mu.Unlock()
+	return f.alloc.recover()
+}
+
+func (f *FiemapFile) closeFile() error {
+	return errors.Join(f.alloc.close(), f.File.Close())
 }
 
 func windowsErrno(err error) syscall.Errno {
@@ -116,4 +102,9 @@ func windowsErrno(err error) syscall.Errno {
 		return errno
 	}
 	return syscall.EINVAL
+}
+
+// Close closes the file and what the FiemapFile holds open for it.
+func (f *FiemapFile) Close() error {
+	return f.closeFile()
 }

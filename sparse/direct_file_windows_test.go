@@ -1,6 +1,7 @@
 package sparse
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"testing"
@@ -20,7 +21,7 @@ func TestDirectFileAllowsNameChangesWhileOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	if _, err := f.WriteAt([]byte("data"), 0); err != nil {
+	if _, err := f.WriteAt(testBlocks(1, 1), 0); err != nil {
 		t.Fatal(err)
 	}
 
@@ -50,9 +51,9 @@ func TestDirectFileAllowsNameChangesWhileOpen(t *testing.T) {
 		t.Fatalf("hard link onto a removed open name: %v", err)
 	}
 
-	buf := make([]byte, 4)
-	if _, err := f.ReadAt(buf, 0); err != nil || string(buf) != "data" {
-		t.Fatalf("open handle after name changes read %q, %v", buf, err)
+	buf := AllocateAligned(testBlock)
+	if _, err := f.ReadAt(buf, 0); err != nil || !bytes.Equal(buf, testBlocks(1, 1)) {
+		t.Fatalf("open handle after name changes read %q, %v", buf[:4], err)
 	}
 	if _, err := os.Stat(head); !os.IsNotExist(err) {
 		t.Fatalf("creating a file with a removed open name must be possible: %v", err)
@@ -74,7 +75,7 @@ func TestDirectFileOpenFlags(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.WriteAt([]byte("abcd"), 0); err != nil {
+	if _, err := f.WriteAt(testBlocks('a', 1), 0); err != nil {
 		t.Fatal(err)
 	}
 	f.Close()
@@ -84,11 +85,11 @@ func TestDirectFileOpenFlags(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.Close()
-	if _, err := r.WriteAt([]byte("x"), 0); err == nil {
+	if _, err := r.WriteAt(testBlocks('x', 1), 0); err == nil {
 		t.Fatal("write through a read-only handle succeeded")
 	}
-	buf := make([]byte, 4)
-	if _, err := r.ReadAt(buf, 0); err != nil || string(buf) != "abcd" {
-		t.Fatalf("read-only handle read %q, %v", buf, err)
+	buf := AllocateAligned(testBlock)
+	if _, err := r.ReadAt(buf, 0); err != nil || !bytes.Equal(buf, testBlocks('a', 1)) {
+		t.Fatalf("read-only handle read %q, %v", buf[:8], err)
 	}
 }

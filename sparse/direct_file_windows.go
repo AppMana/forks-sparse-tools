@@ -9,17 +9,29 @@ import (
 const fsctlSetSparse = 0x000900c4
 
 func openDirectFile(name string, flag int, perm os.FileMode, create bool) (*os.File, error) {
-	file, err := openShareDelete(name, flag, perm)
+	file, err := openShareDeleteFlags(name, flag, perm, fileFlagNoBuffering)
 	if err != nil && create {
-		file, err = openShareDelete(name, os.O_CREATE|flag, perm)
+		file, err = openShareDeleteFlags(name, os.O_CREATE|flag, perm, fileFlagNoBuffering)
 	}
 	if err != nil {
 		return nil, err
 	}
+	return markSparse(file, flag)
+}
 
-	// Windows has no O_DIRECT equivalent in os.OpenFile. Preserve the common
-	// replica I/O path with buffered handles, but mark every writable layer
-	// sparse so FSCTL_SET_ZERO_DATA can deallocate unmapped ranges on NTFS/ReFS.
+// openDirectFileFlags opens name with fileFlags, marked sparse when it is
+// opened for writing.
+func openDirectFileFlags(name string, flag int, perm os.FileMode, fileFlags uint32) (*os.File, error) {
+	file, err := openShareDeleteFlags(name, flag, perm, fileFlags)
+	if err != nil {
+		return nil, err
+	}
+	return markSparse(file, flag)
+}
+
+// markSparse marks a writable file sparse, so the volume allocates only what
+// is written and FSCTL_SET_ZERO_DATA can deallocate.
+func markSparse(file *os.File, flag int) (*os.File, error) {
 	if flag&(os.O_WRONLY|os.O_RDWR) != 0 {
 		var returned uint32
 		if err := windows.DeviceIoControl(
@@ -36,6 +48,13 @@ func openDirectFile(name string, flag int, perm os.FileMode, create bool) (*os.F
 // Replica disk images stay open while their names are removed, hard linked
 // and replaced; os.OpenFile handles make Windows refuse those operations.
 func openShareDelete(name string, flag int, perm os.FileMode) (*os.File, error) {
+	return openShareDeleteFlags(name, flag, perm, 0)
+}
+
+// openShareDeleteFlags opens name with FILE_SHARE_DELETE and the given
+// FILE_FLAG_* values. Direct files pass FILE_FLAG_NO_BUFFERING, the Windows
+// counterpart of O_DIRECT.
+func openShareDeleteFlags(name string, flag int, perm os.FileMode, fileFlags uint32) (*os.File, error) {
 	path, err := windows.UTF16PtrFromString(name)
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: name, Err: err}
@@ -72,7 +91,7 @@ func openShareDelete(name string, flag int, perm os.FileMode) (*os.File, error) 
 
 	handle, err := windows.CreateFile(path, access,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
-		nil, disposition, attrs, 0)
+		nil, disposition, attrs|fileFlags, 0)
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: name, Err: err}
 	}

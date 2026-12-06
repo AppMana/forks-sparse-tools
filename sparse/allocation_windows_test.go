@@ -2,7 +2,6 @@ package sparse
 
 import (
 	"os"
-	"strings"
 	"testing"
 	"unsafe"
 
@@ -15,7 +14,7 @@ var getDiskFreeSpaceW = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetDis
 // ReFS with 4 KiB clusters reports sparse allocation per 4 KiB block; NTFS
 // allocates sparse files in 64 KiB units, and so does ReFS with 64 KiB
 // clusters.
-func exactAllocationVolume(t *testing.T, dir string) (root string, exact bool) {
+func exactAllocationVolume(t *testing.T, dir string) (root string, exact bool, cluster int64, fs string) {
 	t.Helper()
 	path, err := windows.UTF16PtrFromString(dir)
 	if err != nil {
@@ -40,32 +39,27 @@ func exactAllocationVolume(t *testing.T, dir string) (root string, exact bool) {
 		t.Fatal(err)
 	}
 	root = windows.UTF16ToString(rootBuf)
-	fs := windows.UTF16ToString(fsName)
-	cluster := sectorsPerCluster * bytesPerSector
-	t.Logf("%s is %s with %d-byte clusters", root, fs, cluster)
-	return root, fs == "ReFS" && cluster == 4096
+	fs = windows.UTF16ToString(fsName)
+	clusterSize := sectorsPerCluster * bytesPerSector
+	t.Logf("%s is %s with %d-byte clusters", root, fs, clusterSize)
+	return root, fs == "ReFS" && clusterSize == 4096, int64(clusterSize), fs
 }
 
-// The engine maps every 4 KiB block of a volume to the snapshot layer that
-// holds it from the layers' allocated ranges, so a replica directory whose
-// filesystem reports coarser allocation would read blocks from the wrong layer.
-func TestCheckExactAllocation(t *testing.T) {
+// AllocationUnit measures the volume's sparse allocation unit: 64 KiB on
+// NTFS with 4 KiB clusters (16 clusters) and ReFS uses its cluster size.
+func TestAllocationUnit(t *testing.T) {
 	dir := t.TempDir()
-	root, exact := exactAllocationVolume(t, dir)
-	err := CheckExactAllocation(dir)
-	if exact {
-		if err != nil {
-			t.Fatalf("CheckExactAllocation(%s) refused a volume with exact allocation: %v", dir, err)
-		}
-	} else {
-		if err == nil {
-			t.Fatalf("CheckExactAllocation(%s) accepted %s, which does not report exact 4 KiB allocation", dir, root)
-		}
-		for _, want := range []string{root, "ReFS with 4 KiB clusters"} {
-			if !strings.Contains(err.Error(), want) {
-				t.Errorf("refusal %q does not name %q", err, want)
-			}
-		}
+	root, _, cluster, fs := exactAllocationVolume(t, dir)
+	want := cluster
+	if fs == "NTFS" {
+		want = 16 * cluster
+	}
+	got, err := AllocationUnit(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Errorf("AllocationUnit(%s) on %s = %d, want %d", dir, root, got, want)
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {

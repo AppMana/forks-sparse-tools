@@ -1,6 +1,7 @@
 package sparse
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,7 +20,7 @@ func TestRemoveNameFreesTheNameOfAnOpenFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	if _, err := f.WriteAt([]byte("open"), 0); err != nil {
+	if _, err := f.WriteAt(testBlocks(1, 1), 0); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(other, []byte("link"), 0666); err != nil {
@@ -47,9 +48,9 @@ func TestRemoveNameFreesTheNameOfAnOpenFile(t *testing.T) {
 	if data, err := os.ReadFile(name); err != nil || string(data) != "link" {
 		t.Fatalf("%s = %q, %v; want the linked file", name, data, err)
 	}
-	buf := make([]byte, 4)
-	if _, err := f.ReadAt(buf, 0); err != nil || string(buf) != "open" {
-		t.Fatalf("open handle after RemoveName read %q, %v", buf, err)
+	buf := AllocateAligned(testBlock)
+	if _, err := f.ReadAt(buf, 0); err != nil || !bytes.Equal(buf, testBlocks(1, 1)) {
+		t.Fatalf("open handle after RemoveName read %q, %v", buf[:4], err)
 	}
 }
 
