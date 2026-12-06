@@ -2,6 +2,7 @@ package sparse
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -226,18 +227,107 @@ func TestLayerWithDataButNoMapFails(t *testing.T) {
 	}
 }
 
-// A sparse file the volume has allocated nothing to is an empty layer.
+// A sparse file the volume has allocated nothing to is an empty layer, map or
+// not: a writer that stopped between creating the file and its map left it so.
 func TestEmptyLayerWithoutMapIsEmpty(t *testing.T) {
 	f := newTestLayer(t, filepath.Join(t.TempDir(), "volume-head-000.img"), 1<<20)
-	defer f.Close()
-	assertExtents(t, "empty layer", f)
 	mapName, err := allocationMapPath(f.File)
 	if err != nil {
 		t.Fatal(err)
 	}
+	name := f.Name()
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(mapName); err != nil {
+		t.Fatal(err)
+	}
+	f, err = NewDirectFileIoProcessor(name, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	assertExtents(t, "empty layer", f)
 	if _, err := os.Stat(mapName); !os.IsNotExist(err) {
 		t.Errorf("a query created the allocation map: %v", err)
 	}
+}
+
+// A layer created and never written is empty at any size. NTFS keeps the data
+// of a small file in its file record and reports all of it allocated, so the
+// volume cannot tell an unwritten small layer from a written one.
+func TestNewLayerIsEmptyAtAnySize(t *testing.T) {
+	for _, size := range []int64{9, testBlock, 3*testBlock + 5, 1 << 20} {
+		dir := t.TempDir()
+		f := newTestLayer(t, filepath.Join(dir, "volume-head-001.img"), size)
+		f = reopenTestLayer(t, f)
+		assertExtents(t, fmt.Sprintf("new %d-byte layer", size), f)
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		target, err := NewDirectFileIoProcessor(filepath.Join(dir, "volume-snap-000.img"), os.O_RDWR|os.O_CREATE, 0666)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := target.Truncate(size); err != nil {
+			t.Fatal(err)
+		}
+		target = reopenTestLayer(t, target)
+		assertExtents(t, fmt.Sprintf("new %d-byte sync target", size), target)
+		if err := target.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Opening a layer with O_TRUNC empties it: growing it again brings back none of
+// its blocks.
+func TestOpenTruncateEmptiesTheLayer(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "volume-head-002.img")
+	f := newTestLayer(t, name, 16*testBlock)
+	if _, err := f.WriteAt(testBlocks(1, 2), 4*testBlock); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	g, err := NewDirectFileIoProcessor(name, os.O_RDWR|os.O_TRUNC, 0666, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Truncate(16 * testBlock); err != nil {
+		t.Fatal(err)
+	}
+	assertExtents(t, "truncated layer", g)
+	g = reopenTestLayer(t, g)
+	defer g.Close()
+	assertExtents(t, "reopened truncated layer", g)
+	got := AllocateAligned(2 * testBlock)
+	if _, err := g.ReadAt(got, 4*testBlock); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, make([]byte, 2*testBlock)) {
+		t.Error("the truncated layer still holds its old data")
+	}
+}
+
+// Shrinking a layer drops the blocks cut off.
+func TestShrinkDropsTheBlocksCutOff(t *testing.T) {
+	f := newTestLayer(t, filepath.Join(t.TempDir(), "volume-head-003.img"), 8*testBlock)
+	if _, err := f.WriteAt(testBlocks(1, 4), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(2*testBlock + 7); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(8 * testBlock); err != nil {
+		t.Fatal(err)
+	}
+	assertExtents(t, "shrunk layer", f, testRange{0, 3 * testBlock})
+	f = reopenTestLayer(t, f)
+	defer f.Close()
+	assertExtents(t, "reopened shrunk layer", f, testRange{0, 3 * testBlock})
 }
 
 func corruptMapByte(t *testing.T, name string, offset int64) {
@@ -397,6 +487,36 @@ func TestAdoptAllocationRecordsWholeBlocks(t *testing.T) {
 	if err := AdoptAllocation(partial, block); err == nil {
 		t.Error("adopted a file with a write that is not a whole block")
 	}
+}
+
+// A restore that starts over re-creates its target, which is adopted again.
+func TestRecreatedRestoreTargetIsAdopted(t *testing.T) {
+	const block = 2 << 20
+	name := filepath.Join(t.TempDir(), "volume-snap-restore.img")
+	for i, at := range []int64{block, 5 * block} {
+		f, err := CreateSparseFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Truncate(8 * block); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteAt(bytes.Repeat([]byte{byte(i + 1)}, block), at); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := AdoptAllocation(name, block); err != nil {
+			t.Fatalf("adopting restore %d: %v", i, err)
+		}
+	}
+	g, err := NewDirectFileIoProcessor(name, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+	assertExtents(t, "re-created restore target", g, testRange{5 * block, 6 * block})
 }
 
 // The map of a 4 TiB layer reaches about 257 MiB into its stream; the stream

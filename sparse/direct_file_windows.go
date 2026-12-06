@@ -9,24 +9,52 @@ import (
 const fsctlSetSparse = 0x000900c4
 
 func openDirectFile(name string, flag int, perm os.FileMode, create bool) (*os.File, error) {
-	file, err := openShareDeleteFlags(name, flag, perm, fileFlagNoBuffering)
-	if err != nil && create {
-		file, err = openShareDeleteFlags(name, os.O_CREATE|flag, perm, fileFlagNoBuffering)
+	if create {
+		flag |= os.O_CREATE
 	}
-	if err != nil {
-		return nil, err
-	}
-	return markSparse(file, flag)
+	return openLayerFile(name, flag, perm, fileFlagNoBuffering)
 }
 
-// openDirectFileFlags opens name with fileFlags, marked sparse when it is
-// opened for writing.
-func openDirectFileFlags(name string, flag int, perm os.FileMode, fileFlags uint32) (*os.File, error) {
-	file, err := openShareDeleteFlags(name, flag, perm, fileFlags)
+// openLayerFile opens a layer file, marked sparse when it is opened for
+// writing. A layer file it creates gets an empty allocation map before anything
+// can extend or write it, and one it truncates loses its blocks in the order a
+// punch removes them, so the map never claims data the layer does not hold.
+func openLayerFile(name string, flag int, perm os.FileMode, fileFlags uint32) (*os.File, error) {
+	base := flag &^ (os.O_CREATE | os.O_EXCL | os.O_TRUNC)
+	created := false
+	file, err := openShareDeleteFlags(name, base, perm, fileFlags)
+	switch {
+	case err == nil && flag&(os.O_CREATE|os.O_EXCL) == os.O_CREATE|os.O_EXCL:
+		_ = file.Close()
+		return nil, &os.PathError{Op: "open", Path: name, Err: os.ErrExist}
+	case os.IsNotExist(err) && flag&os.O_CREATE != 0:
+		file, err = openShareDeleteFlags(name, base|os.O_CREATE|os.O_EXCL, perm, fileFlags)
+		created = err == nil
+		if os.IsExist(err) && flag&os.O_EXCL == 0 {
+			file, err = openShareDeleteFlags(name, base, perm, fileFlags)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
-	return markSparse(file, flag)
+	if file, err = markSparse(file, flag); err != nil {
+		return nil, err
+	}
+	m := newAllocationMap(file)
+	switch {
+	case created:
+		_, err = m.openStore(true)
+	case flag&os.O_TRUNC != 0:
+		err = m.empty()
+	}
+	if closeErr := m.close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+	return file, nil
 }
 
 // markSparse marks a writable file sparse, so the volume allocates only what

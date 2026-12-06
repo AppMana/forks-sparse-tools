@@ -54,7 +54,7 @@ func AllocationUnit(dir string) (int64, error) {
 // CreateSparseFile creates name, replacing any file there, as an empty sparse
 // file for a writer that writes it through its own handle.
 func CreateSparseFile(name string) (*os.File, error) {
-	return openDirectFileFlags(name, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0666, 0)
+	return openLayerFile(name, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0666, 0)
 }
 
 // AdoptAllocation gives name, a sparse file a writer outside this package
@@ -79,8 +79,10 @@ func AdoptAllocation(name string, blockSize int64) error {
 	defer file.Close()
 	if mapName, err := allocationMapPath(file); err != nil {
 		return err
-	} else if _, err := os.Stat(mapName); err == nil {
-		return fmt.Errorf("%v already has an allocation map", name)
+	} else if info, err := os.Stat(mapName); err == nil && info.Size() != 0 {
+		return fmt.Errorf("%v already has blocks in its allocation map", name)
+	} else if err != nil && !os.IsNotExist(err) {
+		return err
 	}
 	info, err := file.Stat()
 	if err != nil {

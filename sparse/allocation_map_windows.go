@@ -499,6 +499,13 @@ func (m *allocationMap) punchHole(offset, length int64) error {
 	if err := m.recover(); err != nil {
 		return err
 	}
+	return m.punchHoleLocked(offset, length)
+}
+
+func (m *allocationMap) punchHoleLocked(offset, length int64) error {
+	if length <= 0 {
+		return nil
+	}
 	end := offset + length
 	full0, full1 := (offset+mapBlock-1)/mapBlock, end/mapBlock
 	edges := []int64{offset / mapBlock}
@@ -551,8 +558,9 @@ func (m *allocationMap) punchHole(offset, length int64) error {
 	})
 }
 
-// truncate drops the blocks a shrink cuts off from the map before the file
-// shrinks, so growing the file again does not bring them back.
+// truncate punches the whole blocks a shrink cuts off before the file shrinks,
+// so a writer that stops in between leaves them holes, and growing the file
+// again does not bring them back.
 func (m *allocationMap) truncate(size int64, truncate func(int64) error) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -563,18 +571,51 @@ func (m *allocationMap) truncate(size int64, truncate func(int64) error) error {
 	if err != nil {
 		return err
 	}
-	if size < info.Size() {
-		first := (size + mapBlock - 1) / mapBlock
-		last := (info.Size() - 1) / mapBlock
-		if first <= last {
-			if err := m.update(first, last, func(p *mapPage, i int64) {
-				setBit(&p.set, i, false)
-			}); err != nil {
-				return err
-			}
+	if cut := (size + mapBlock - 1) / mapBlock * mapBlock; cut < info.Size() {
+		if err := m.punchHoleLocked(cut, info.Size()-cut); err != nil {
+			return err
 		}
 	}
 	return truncate(size)
+}
+
+// empty truncates the layer to nothing. Its blocks are punched first, so a
+// writer that stops before the file is truncated leaves holes. A layer whose
+// map is missing or invalid holds nothing anyone can read; it is truncated and
+// given an empty map.
+func (m *allocationMap) empty() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	info, err := m.file.Stat()
+	if err != nil {
+		return err
+	}
+	err = m.recover()
+	if err == nil {
+		err = m.punchHoleLocked(0, info.Size())
+	}
+	if err != nil && !errors.Is(err, ErrAllocationMapInvalid) {
+		return err
+	}
+	if err := m.file.Truncate(0); err != nil {
+		return err
+	}
+	if err := m.file.Sync(); err != nil {
+		return err
+	}
+	store, err := m.openStore(true)
+	if err != nil {
+		return err
+	}
+	if err := store.Truncate(0); err != nil {
+		return err
+	}
+	if err := store.Sync(); err != nil {
+		return err
+	}
+	m.cache = map[uint32]*mapPage{}
+	m.recovered = true
+	return nil
 }
 
 // extents returns the runs of set blocks in [start, start+length), reading
