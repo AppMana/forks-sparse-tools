@@ -8,7 +8,8 @@ import (
 
 // Replica disk images stay open while the engine removes, hard links and
 // replaces their names (snapshot, revert, coalesce). Linux allows that on open
-// files; Windows only allows it when every open handle grants FILE_SHARE_DELETE.
+// files; Windows only allows it when every open handle grants FILE_SHARE_DELETE,
+// and ReFS frees a removed name only through RemoveName.
 func TestDirectFileAllowsNameChangesWhileOpen(t *testing.T) {
 	dir := t.TempDir()
 	head := filepath.Join(dir, "volume-head-000.img")
@@ -26,7 +27,7 @@ func TestDirectFileAllowsNameChangesWhileOpen(t *testing.T) {
 	if err := os.Link(head, snap); err != nil {
 		t.Fatalf("hard link of open image: %v", err)
 	}
-	if err := os.Remove(head); err != nil {
+	if err := RemoveName(head); err != nil {
 		t.Fatalf("remove of open image name: %v", err)
 	}
 	if _, err := os.Stat(head); !os.IsNotExist(err) {
@@ -42,7 +43,7 @@ func TestDirectFileAllowsNameChangesWhileOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer g.Close()
-	if err := os.Remove(target); err != nil {
+	if err := RemoveName(target); err != nil {
 		t.Fatalf("remove of open replaced image: %v", err)
 	}
 	if err := os.Link(snap, target); err != nil {
