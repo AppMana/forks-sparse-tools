@@ -607,3 +607,40 @@ func TestReplaceNameDropsTheReplacedMap(t *testing.T) {
 		t.Errorf("the moved layer's map is gone: %v", err)
 	}
 }
+
+// A file that is not a layer, such as a replica's .img.meta, has no
+// allocation map; opened as the buffered file a rebuild sends it from, its
+// extents are the data the volume holds for it, so a Windows replica can be
+// a rebuild source.
+func TestBufferedFileWithoutMapReportsItsData(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "volume-head-003.img.meta")
+	meta := []byte(`{"Parent":"volume-snap-1.img","Removed":false,"UserCreated":false,"Created":"2026-12-07T16:04:47Z","Labels":null}`)
+	if err := os.WriteFile(name, meta, 0666); err != nil {
+		t.Fatal(err)
+	}
+	f, err := NewBufferedFileIoProcessor(name, os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	_, exts, errno := f.GetFieMap().FiemapRegion(16, 0, uint64(len(meta)))
+	if errno != 0 {
+		t.Fatalf("extents of %s: %v", filepath.Base(name), errno)
+	}
+	var covered int64
+	for _, e := range exts {
+		if int64(e.Logical) != covered {
+			t.Fatalf("extents %+v leave a gap at %d", exts, covered)
+		}
+		covered += int64(e.Length)
+	}
+	if covered < int64(len(meta)) {
+		t.Fatalf("extents %+v cover %d of %d bytes", exts, covered, len(meta))
+	}
+	if exts[len(exts)-1].Flags&FIEMAP_EXTENT_LAST == 0 {
+		t.Errorf("last extent %+v lacks FIEMAP_EXTENT_LAST", exts[len(exts)-1])
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(name), allocationMapDir)); !os.IsNotExist(err) {
+		t.Errorf("reading %s created an allocation map: %v", filepath.Base(name), err)
+	}
+}

@@ -30,6 +30,8 @@ type FileIoProcessor interface {
 	Stat() (os.FileInfo, error)
 }
 
+// BufferedFileIoProcessor is a file that is not a layer, such as a replica's
+// .img.meta; layers are DirectFileIoProcessors.
 type BufferedFileIoProcessor struct {
 	*FiemapFile
 }
@@ -45,11 +47,11 @@ func NewBufferedFileIoProcessor(name string, flag int, perm os.FileMode, isCreat
 		return nil, err
 	}
 
-	return &BufferedFileIoProcessor{NewFiemapFile(file)}, nil
+	return &BufferedFileIoProcessor{newPlainFiemapFile(file)}, nil
 }
 
 func NewBufferedFileIoProcessorByFP(fp *os.File) *BufferedFileIoProcessor {
-	return &BufferedFileIoProcessor{NewFiemapFile(fp)}
+	return &BufferedFileIoProcessor{newPlainFiemapFile(fp)}
 }
 
 func (file *BufferedFileIoProcessor) WriteAt(data []byte, offset int64) (int, error) {

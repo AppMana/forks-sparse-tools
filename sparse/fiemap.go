@@ -70,6 +70,11 @@ func NewFiemapFile(f *os.File) *FiemapFile {
 	return &FiemapFile{f}
 }
 
+// newPlainFiemapFile is a file that is not a layer; FIEMAP serves both.
+func newPlainFiemapFile(f *os.File) *FiemapFile {
+	return NewFiemapFile(f)
+}
+
 // Fiemap : call FIEMAP ioctl
 func (f FiemapFile) Fiemap(size uint32) (uint32, []Extent, syscall.Errno) {
 	extents := make([]Extent, size+1)
