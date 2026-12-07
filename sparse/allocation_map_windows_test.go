@@ -622,8 +622,15 @@ func TestBufferedFileWithoutMapReportsItsData(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
 	_, exts, errno := f.GetFieMap().FiemapRegion(16, 0, uint64(len(meta)))
+	if err := f.Close(); err != nil {
+		t.Errorf("close %s: %v", filepath.Base(name), err)
+	}
+	// The replica renames and removes a sent .img.meta; the sender's handle
+	// must not hold it.
+	if err := os.Remove(name); err != nil {
+		t.Errorf("remove %s after the sender closed it: %v", filepath.Base(name), err)
+	}
 	if errno != 0 {
 		t.Fatalf("extents of %s: %v", filepath.Base(name), errno)
 	}

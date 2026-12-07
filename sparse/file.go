@@ -34,6 +34,7 @@ type FileIoProcessor interface {
 // .img.meta; layers are DirectFileIoProcessors.
 type BufferedFileIoProcessor struct {
 	*FiemapFile
+	readOnly bool
 }
 
 func NewBufferedFileIoProcessor(name string, flag int, perm os.FileMode, isCreate ...bool) (*BufferedFileIoProcessor, error) {
@@ -47,11 +48,11 @@ func NewBufferedFileIoProcessor(name string, flag int, perm os.FileMode, isCreat
 		return nil, err
 	}
 
-	return &BufferedFileIoProcessor{newPlainFiemapFile(file)}, nil
+	return &BufferedFileIoProcessor{FiemapFile: newPlainFiemapFile(file), readOnly: flag&(os.O_WRONLY|os.O_RDWR) == 0}, nil
 }
 
 func NewBufferedFileIoProcessorByFP(fp *os.File) *BufferedFileIoProcessor {
-	return &BufferedFileIoProcessor{newPlainFiemapFile(fp)}
+	return &BufferedFileIoProcessor{FiemapFile: newPlainFiemapFile(fp)}
 }
 
 func (file *BufferedFileIoProcessor) WriteAt(data []byte, offset int64) (int, error) {
@@ -82,11 +83,14 @@ func (file *BufferedFileIoProcessor) Size() (int64, error) {
 	return info.Size(), nil
 }
 
+// Close flushes a file opened for writing and always closes it: a handle left
+// open keeps Windows from renaming or removing the file.
 func (file *BufferedFileIoProcessor) Close() error {
-	if err := file.Sync(); err != nil {
-		return err
+	var syncErr error
+	if !file.readOnly {
+		syncErr = file.Sync()
 	}
-	return file.closeFile()
+	return errors.Join(syncErr, file.closeFile())
 }
 
 func (file *DirectFileIoProcessor) Close() error {
