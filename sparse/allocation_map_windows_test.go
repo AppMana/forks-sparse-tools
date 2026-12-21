@@ -651,3 +651,39 @@ func TestBufferedFileWithoutMapReportsItsData(t *testing.T) {
 		t.Errorf("reading %s created an allocation map: %v", filepath.Base(name), err)
 	}
 }
+
+func TestBufferedFilePunchesSparseHolesWithoutAllocationMap(t *testing.T) {
+	dir := t.TempDir()
+	name := filepath.Join(dir, "backing.tmp")
+	f, err := NewBufferedFileIoProcessor(name, os.O_RDWR, 0666, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const size = 256 * 1024
+	if err := f.Truncate(size); err != nil {
+		t.Fatal(err)
+	}
+	chunk := bytes.Repeat([]byte{0x5a}, 64*1024)
+	if _, err := f.WriteAt(chunk, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt(chunk, 192*1024); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.UnmapAt(128*1024, 64*1024); err != nil {
+		t.Fatalf("UnmapAt on buffered plain file failed: %v", err)
+	}
+	got := make([]byte, 64*1024)
+	if _, err := f.ReadAt(got, 64*1024); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, make([]byte, 64*1024)) {
+		t.Fatalf("punched hole was not zeroed")
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, allocationMapDir)); !os.IsNotExist(err) {
+		t.Fatalf("buffered file hole punch created an allocation map directory: %v", err)
+	}
+}
