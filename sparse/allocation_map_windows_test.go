@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync"
 	"testing"
 	"unsafe"
 
@@ -685,5 +686,49 @@ func TestBufferedFilePunchesSparseHolesWithoutAllocationMap(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, allocationMapDir)); !os.IsNotExist(err) {
 		t.Fatalf("buffered file hole punch created an allocation map directory: %v", err)
+	}
+}
+
+func TestConcurrentAllocatedOverwritesAndPunchHole(t *testing.T) {
+	const workers = 16
+	const rounds = 8
+	f := newTestLayer(t, filepath.Join(t.TempDir(), "volume-head-000.img"), workers*testBlock)
+	defer f.Close()
+
+	if _, err := f.WriteAt(testBlocks(0x11, workers), 0); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers*rounds)
+	for w := 0; w < workers; w++ {
+		w := w
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for r := 0; r < rounds; r++ {
+				buf := testBlocks(byte(0x20+w), 1)
+				if _, err := f.WriteAt(buf, int64(w)*testBlock); err != nil {
+					errCh <- err
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	assertExtents(t, "after concurrent overwrites", f, testRange{0, workers * testBlock})
+	for w := 0; w < workers; w++ {
+		got := AllocateAligned(testBlock)
+		if _, err := f.ReadAt(got, int64(w)*testBlock); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, testBlocks(byte(0x20+w), 1)) {
+			t.Fatalf("block %d mismatch after concurrent overwrites", w)
+		}
 	}
 }

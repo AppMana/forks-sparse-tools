@@ -131,11 +131,13 @@ func equal4(b []byte, m [4]byte) bool {
 // the volume every time, so they see changes other processes made; pages the
 // writer changes are cached, since a layer has one writer at a time.
 type allocationMap struct {
+	ioMu      sync.RWMutex
 	mu        sync.Mutex
 	file      *os.File
 	store     *os.File
 	through   *os.File
 	cache     map[uint32]*mapPage
+	pageBuf   []byte
 	recovered bool
 }
 
@@ -231,6 +233,10 @@ func (m *allocationMap) throughHandle() (*os.File, error) {
 }
 
 func (m *allocationMap) close() error {
+	m.ioMu.Lock()
+	defer m.ioMu.Unlock()
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	var errs []error
 	if m.store != nil {
 		errs = append(errs, m.store.Close())
@@ -279,11 +285,18 @@ func volumeAllocated(file *os.File) (bool, error) {
 	return len(ranges) > 0, nil
 }
 
+func (m *allocationMap) alignedPageBuf() []byte {
+	if m.pageBuf == nil {
+		m.pageBuf = AllocateAligned(mapPageSize)
+	}
+	return m.pageBuf
+}
+
 func (m *allocationMap) readPageFrom(store *os.File, index uint32) (*mapPage, error) {
 	if store == nil {
 		return &mapPage{index: index}, nil
 	}
-	buf := AllocateAligned(mapPageSize)
+	buf := m.alignedPageBuf()
 	n, err := store.ReadAt(buf, int64(index)*mapPageSize)
 	if err != nil && !errors.Is(err, io.EOF) {
 		return nil, err
@@ -319,7 +332,7 @@ func (m *allocationMap) writePage(p *mapPage) error {
 	if err != nil {
 		return err
 	}
-	buf := AllocateAligned(mapPageSize)
+	buf := m.alignedPageBuf()
 	p.encode(buf)
 	_, err = store.WriteAt(buf, int64(p.index)*mapPageSize)
 	return err
@@ -417,6 +430,22 @@ func (m *allocationMap) zeroBlocks(offset, length int64) error {
 	return setZeroData(through, offset, length)
 }
 
+func (m *allocationMap) allBlocksSetLocked(first, last int64) (bool, error) {
+	if err := m.recover(); err != nil {
+		return false, err
+	}
+	for b := first; b <= last; b++ {
+		set, err := m.isSet(b)
+		if err != nil {
+			return false, err
+		}
+		if !set {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 // writeAt writes data at offset. Blocks the layer already holds are written
 // through write, which is the caller's handle; blocks it does not hold are
 // written whole through to the volume and recorded in the map before writeAt
@@ -426,22 +455,29 @@ func (m *allocationMap) writeAt(data []byte, offset int64, write func([]byte, in
 	if len(data) == 0 {
 		return 0, nil
 	}
+	first, last := offset/mapBlock, (offset+int64(len(data))-1)/mapBlock
+
+	m.ioMu.RLock()
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if err := m.recover(); err != nil {
+	allSet, err := m.allBlocksSetLocked(first, last)
+	m.mu.Unlock()
+	if err != nil {
+		m.ioMu.RUnlock()
 		return 0, err
 	}
-	first, last := offset/mapBlock, (offset+int64(len(data))-1)/mapBlock
-	allSet := true
-	for b := first; b <= last; b++ {
-		set, err := m.isSet(b)
-		if err != nil {
-			return 0, err
-		}
-		if !set {
-			allSet = false
-			break
-		}
+	if allSet {
+		defer m.ioMu.RUnlock()
+		return write(data, offset)
+	}
+	m.ioMu.RUnlock()
+
+	m.ioMu.Lock()
+	defer m.ioMu.Unlock()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	allSet, err = m.allBlocksSetLocked(first, last)
+	if err != nil {
+		return 0, err
 	}
 	if allSet {
 		return write(data, offset)
@@ -494,6 +530,8 @@ func (m *allocationMap) punchHole(offset, length int64) error {
 	if length <= 0 {
 		return nil
 	}
+	m.ioMu.Lock()
+	defer m.ioMu.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.recover(); err != nil {
@@ -562,6 +600,8 @@ func (m *allocationMap) punchHoleLocked(offset, length int64) error {
 // so a writer that stops in between leaves them holes, and growing the file
 // again does not bring them back.
 func (m *allocationMap) truncate(size int64, truncate func(int64) error) error {
+	m.ioMu.Lock()
+	defer m.ioMu.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.recover(); err != nil {
@@ -584,6 +624,8 @@ func (m *allocationMap) truncate(size int64, truncate func(int64) error) error {
 // map is missing or invalid holds nothing anyone can read; it is truncated and
 // given an empty map.
 func (m *allocationMap) empty() error {
+	m.ioMu.Lock()
+	defer m.ioMu.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	info, err := m.file.Stat()
